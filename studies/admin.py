@@ -15,6 +15,12 @@ scoped to the user's own participants, 404 otherwise):
 - `send-email-by-ids/` (`studies_studyparticipant_send_email_by_ids`): GET
   form, POST emails participants listed by pseudo_id.
 Recipient addresses are never shown to the sender.
+
+Participant profiles (`/admin/studies/participantprofile/`, proxy of
+users.Profile): a read-only list of all participant profiles, also those who
+never joined, by profile pk plus pseudo_id and approval status when joined.
+Researchers of any study may view it and email selected profiles with the
+"Send an email to selected profiles" action; no personal identifiers are shown.
 """
 
 import json
@@ -43,6 +49,7 @@ from .forms import (
 from .models import (
     Consent,
     InfoSheet,
+    ParticipantProfile,
     PrivacyNotice,
     Study,
     StudyAsset,
@@ -126,6 +133,66 @@ def _consent_summary(study_participant):
         optional.filter(is_complete=True).count(),
         optional.count(),
     )
+
+
+def _send_email(recipient, subject, message, reply_to=None):
+    """Send one email synchronously, never exposing the recipient address.
+
+    The From address stays on the authenticated DEFAULT_FROM_EMAIL domain so
+    it isn't spam-filtered.
+
+    Args:
+        recipient: The recipient address; may be empty.
+        subject: The email subject.
+        message: The email body.
+        reply_to: The sender's chosen Reply-to address, where replies go.
+
+    Returns:
+        1 on success, 0 if ``recipient`` is empty.
+    """
+    if not recipient:
+        return 0
+    email = EmailMessage(
+        subject=subject,
+        body=message,
+        from_email=settings.DEFAULT_FROM_EMAIL,
+        to=[recipient],
+        reply_to=[reply_to] if reply_to else None,
+    )
+    return email.send(fail_silently=False)
+
+
+def _send_researcher_copy(
+    request, subject, message, recipient_ids, id_label="pseudo-IDs"
+):
+    """Email the sending researcher a copy listing who received the message.
+
+    A failed copy is ignored, so it never makes the send itself look failed.
+
+    Args:
+        request: The current request; its user is the researcher.
+        subject: The subject of the original email.
+        message: The body of the original email.
+        recipient_ids: Non-identifying labels of the recipients (pseudo-IDs).
+        id_label: What the labels are called in the copy's text.
+    """
+    if not request.user.email or not recipient_ids:
+        return
+    id_list = "\n".join(recipient_ids)
+    body = (
+        f"Copy of an email sent to {len(recipient_ids)} participant(s) "
+        f"with the following {id_label}:\n"
+        f"{id_list}\n\n"
+        "--- Message ---\n"
+        f"{message}"
+    )
+    email = EmailMessage(
+        subject=f"[Copy] {subject}",
+        body=body,
+        from_email=settings.DEFAULT_FROM_EMAIL,
+        to=[request.user.email],
+    )
+    email.send(fail_silently=True)
 
 
 class ConsentInline(admin.TabularInline):
@@ -336,11 +403,11 @@ class StudyParticipantAdmin(admin.ModelAdmin):
                     )
                     return redirect(change_url)
                 if sent:
-                    self._send_researcher_copy(
+                    _send_researcher_copy(
                         request,
                         form.cleaned_data["subject"],
                         form.cleaned_data["message"],
-                        [participant],
+                        [str(participant.pseudo_id)],
                     )
                     self.message_user(
                         request, "Email sent to the participant.", messages.SUCCESS
@@ -400,7 +467,9 @@ class StudyParticipantAdmin(admin.ModelAdmin):
                             messages.ERROR,
                         )
                         return None
-                self._send_researcher_copy(request, subject, message, sent_to)
+                _send_researcher_copy(
+                    request, subject, message, [str(p.pseudo_id) for p in sent_to]
+                )
                 self.message_user(
                     request,
                     f"Email sent to {sent} of {len(participants)} selected "
@@ -474,7 +543,9 @@ class StudyParticipantAdmin(admin.ModelAdmin):
                             messages.ERROR,
                         )
                         return redirect(changelist_url)
-                self._send_researcher_copy(request, subject, message, sent_to)
+                _send_researcher_copy(
+                    request, subject, message, [str(p.pseudo_id) for p in sent_to]
+                )
                 self.message_user(
                     request,
                     f"Email sent to {sent} participant(s). "
@@ -514,62 +585,145 @@ class StudyParticipantAdmin(admin.ModelAdmin):
     def _send_email_to_participant(
         self, study_participant, subject, message, reply_to=None
     ):
-        """Send one email synchronously, never exposing the recipient address.
-
-        The From address stays on the authenticated DEFAULT_FROM_EMAIL domain so
-        it isn't spam-filtered.
+        """Send one email to a participant via ``_send_email``.
 
         Args:
             study_participant: The participant to email.
             subject: The email subject.
             message: The email body.
-            reply_to: The sender's chosen Reply-to address, where participant
-                replies go.
+            reply_to: The sender's chosen Reply-to address.
 
         Returns:
             1 on success, 0 if the participant has no usable email address.
         """
         if not study_participant.participant:
             return 0
-        recipient = study_participant.participant.email
-        if not recipient:
-            return 0
-        email = EmailMessage(
-            subject=subject,
-            body=message,
-            from_email=settings.DEFAULT_FROM_EMAIL,
-            to=[recipient],
-            reply_to=[reply_to] if reply_to else None,
+        return _send_email(
+            study_participant.participant.email, subject, message, reply_to
         )
-        return email.send(fail_silently=False)
 
-    def _send_researcher_copy(self, request, subject, message, participants):
-        """Email the sending researcher a copy listing who received the message.
 
-        Args:
-            request: The current request; its user is the researcher.
-            subject: The subject of the original email.
-            message: The body of the original email.
-            participants: The participants who received the message.
-        """
-        if not request.user.email or not participants:
-            return
-        id_list = "\n".join(str(p.pseudo_id) for p in participants)
-        body = (
-            f"Copy of an email sent to {len(participants)} participant(s) "
-            "with the following pseudo-IDs:\n"
-            f"{id_list}\n\n"
-            "--- Message ---\n"
-            f"{message}"
+@admin.register(ParticipantProfile)
+class ParticipantProfileAdmin(admin.ModelAdmin):
+    """Read-only list of all participant profiles, joined to the study or not.
+
+    Lets researchers see who signed up without joining and email them. Shows
+    only the profile pk and, for joined profiles, the pseudo_id, approval
+    status and consent summary; never username, email, tax_id or protected
+    identifiers. The view-only detail page shows only the pk.
+    """
+
+    list_display = ("pk", "pseudo_id_link", "status", "consents_summary")
+    list_display_links = None
+    fields = ("id",)
+    readonly_fields = ("id",)
+    actions = ["send_bulk_email"]
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request).filter(user_type="participant")
+        if request.user.is_superuser:
+            return qs
+        if Study.objects.filter(researchers=request.user.profile).exists():
+            return qs
+        return qs.none()
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    @staticmethod
+    def _participation(profile):
+        """Get the profile's StudyParticipant (single study), or None."""
+        return profile.study_participations.first()
+
+    @admin.display(description="Pseudo-ID")
+    def pseudo_id_link(self, obj):
+        participation = self._participation(obj)
+        if not participation:
+            return "-"
+        url = reverse("admin:studies_studyparticipant_change", args=[participation.pk])
+        return format_html('<a href="{}">{}</a>', url, participation.pseudo_id)
+
+    @admin.display(description="Status")
+    def status(self, obj):
+        participation = self._participation(obj)
+        if not participation:
+            return "Not joined"
+        return "Approved" if participation.researcher_approved else "Awaiting approval"
+
+    @admin.display(description="Consents (complete / total)")
+    def consents_summary(self, obj):
+        participation = self._participation(obj)
+        if not participation:
+            return "-"
+        rc, rt, oc, ot = _consent_summary(participation)
+        return f"required {rc}/{rt}, optional {oc}/{ot}"
+
+    @admin.action(description="Send an email to selected profiles")
+    def send_bulk_email(self, request, queryset):
+        # Same action-confirmation pattern as StudyParticipantAdmin.send_bulk_email;
+        # the action name must match the template's hidden "action" input.
+        profiles = list(queryset)
+        contacts = []
+        for study in Study.objects.all():
+            if study.contact_email and study.contact_email not in contacts:
+                contacts.append(study.contact_email)
+        form_kwargs = {"study_contacts": contacts, "user_email": request.user.email}
+        if "send" in request.POST:
+            form = SendParticipantEmailForm(request.POST, **form_kwargs)
+            if form.is_valid():
+                subject = form.cleaned_data["subject"]
+                message = form.cleaned_data["message"]
+                reply_to = form.cleaned_data.get("reply_to")
+                sent_to = []
+                for profile in profiles:
+                    try:
+                        if _send_email(profile.email, subject, message, reply_to):
+                            sent_to.append(profile)
+                    except Exception as exc:
+                        self.message_user(
+                            request,
+                            f"Failed to send some emails: {exc}",
+                            messages.ERROR,
+                        )
+                        return None
+                recipient_ids = []
+                for profile in sent_to:
+                    participation = self._participation(profile)
+                    recipient_ids.append(
+                        str(participation.pseudo_id)
+                        if participation
+                        else f"profile {profile.pk}"
+                    )
+                _send_researcher_copy(
+                    request, subject, message, recipient_ids, id_label="IDs"
+                )
+                self.message_user(
+                    request,
+                    f"Email sent to {len(sent_to)} of {len(profiles)} selected "
+                    "profiles (profiles without an address are skipped).",
+                    messages.SUCCESS,
+                )
+                return None
+        else:
+            form = SendParticipantEmailForm(**form_kwargs)
+        context = {
+            **self.admin_site.each_context(request),
+            "opts": self.model._meta,
+            "form": form,
+            "title": "Send email to selected profiles",
+            "participants": profiles,
+            "selected_pks": [p.pk for p in profiles],
+            "action_checkbox_name": ACTION_CHECKBOX_NAME,
+        }
+        return render(
+            request, "admin/studies/studyparticipant/send_email.html", context
         )
-        email = EmailMessage(
-            subject=f"[Copy] {subject}",
-            body=body,
-            from_email=settings.DEFAULT_FROM_EMAIL,
-            to=[request.user.email],
-        )
-        # A failed copy must not make the participant send look failed.
-        email.send(fail_silently=True)
 
 
 @admin.register(Consent)

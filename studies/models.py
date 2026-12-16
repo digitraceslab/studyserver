@@ -303,6 +303,19 @@ class StudyParticipant(models.Model):
         return f"Participant {self.pseudo_id} in {self.study.title}"
 
 
+class ParticipantProfile(Profile):
+    """Proxy of users.Profile, existing only for the researcher-facing admin
+    list of participant profiles (see studies/admin.py). Adds no data."""
+
+    class Meta:
+        proxy = True
+        verbose_name = "participant profile"
+
+    def __str__(self):
+        # Profile.__str__ may expose identity; show only the pk.
+        return f"Profile {self.pk}"
+
+
 class VersionedText(models.Model):
     """Abstract base for legal text that is versioned instead of overwritten.
 

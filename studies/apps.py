@@ -26,6 +26,7 @@ def _setup_researcher_group(sender, **kwargs):
         "view_studyasset",
         "delete_studyasset",
         "view_studyparticipant",
+        "view_participantprofile",
         "view_consent",
         "view_studysourceconfiguration",
         "change_studysourceconfiguration",
