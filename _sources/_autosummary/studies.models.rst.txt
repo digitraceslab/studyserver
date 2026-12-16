@@ -10,6 +10,7 @@ studies.models
    
       Consent
       InfoSheet
+      ParticipantProfile
       PrivacyNotice
       Study
       StudyAsset

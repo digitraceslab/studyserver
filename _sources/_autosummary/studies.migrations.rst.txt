@@ -61,3 +61,4 @@ studies.migrations
    0049_study_short_description
    0050_infosheet
    0051_remove_study_config_url
+   0052_participantprofile
